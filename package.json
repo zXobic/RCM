@@ -1,8 +1,8 @@
 {
   "name": "rcm",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "description": "Remote Connection Manager",
-  "_updateHinweis": "Auto-Update laeuft ueber SMB (checkSmbUpdate in main.js), NICHT electron-updater. electron-updater ist stillgelegt, weil es nur http/https kann, kein file://SMB. Fuer spaeteren Webserver: build.publish.url auf http://server/pfad aendern, in main.js setupAutoUpdater() reaktivieren und checkSmbUpdate() deaktivieren.",
+  "_updateHinweis": "Updates laufen ueber den eigenen Mechanismus in main.js (checkForUpdates). Quelle wird in den Einstellungen gewaehlt: 'smb' = Freigabe (Pfad in settings.json), 'online' = noch nicht gebaut. electron-updater ist stillgelegt. build.publish ist absichtlich null (kein interner Pfad im Repo).",
   "main": "main.js",
   "author": "Tobias Haase",
   "license": "UNLICENSED",
@@ -31,13 +31,7 @@
     "appId": "com.firma.rcm",
     "productName": "Remote Connection Manager",
     "copyright": "© 2025",
-    "publish": [
-      {
-        "provider": "generic",
-        "url": "file://De0924LTH/RCM_AUP",
-        "channel": "latest"
-      }
-    ],
+    "publish": null,
     "directories": {
       "output": "dist"
     },

@@ -51,6 +51,9 @@ const api = Object.freeze({
     install:  () => ipcRenderer.invoke("update:install"),
     check:    () => ipcRenderer.invoke("update:check"),
     smbInstall: () => ipcRenderer.invoke("smbupdate:install"),
+    checkNow:   () => ipcRenderer.invoke("smbupdate:check"),
+    testSource: (dir) => ipcRenderer.invoke("smbupdate:test", { dir: String(dir || "") }),
+    pickFolder: () => ipcRenderer.invoke("smbupdate:pickFolder"),
   }),
 
   /* --- Settings --- */

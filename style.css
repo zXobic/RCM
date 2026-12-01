@@ -796,6 +796,10 @@ details[open] > .rdp-advanced-summary::before { transform: rotate(90deg); }
 @keyframes update-spin { to { transform: rotate(360deg); } }
 #update-icon.ready::before  { content: "✓"; color: var(--ac); font-size: 16px; }
 #update-icon.error::before  { content: "⚠"; color: var(--err); font-size: 15px; }
+#update-icon.warn::before   { content: "⚠"; color: var(--warn); font-size: 15px; }
+/* Farbiger Streifen links: rot = Einstellung fehlt, orange = gerade nicht erreichbar */
+#update-banner.is-error { border-left: 4px solid var(--err); }
+#update-banner.is-warn  { border-left: 4px solid var(--warn); }
 #update-text {
   flex: 1; color: var(--tx-2); line-height: 1.35;
 }

@@ -315,8 +315,9 @@ ipcMain.handle("vault:forget", async () => {
 // meldet dem Banner ein verfügbares Update. Nutzt normale Datei-Zugriffe
 // (kein http), daher SMB-tauglich – anders als electron-updater.
 
-// UNC-Pfad zur Update-Freigabe (normaler Windows-Pfad, KEIN file://).
-const SMB_UPDATE_DIR = "\\\\De0924LTH\\RCM_AUP$";
+// Update-Quelle kommt aus den Einstellungen (settings.json), nicht mehr aus dem Code:
+//   updateSource: "online" (Standard, noch nicht verfügbar) | "smb"
+//   updatePath:   UNC-Pfad zur Freigabe, z. B. \\server\freigabe\rcm
 const SMB_VERSION_FILE = "version.json";
 const SMB_INSTALLER_NAME = "RCM-Setup.exe";
 
@@ -345,27 +346,46 @@ function smbUpdLog(msg) {
   } catch {}
 }
 
-async function checkSmbUpdate() {
-  if (!app.isPackaged) { smbUpdLog("Dev-Modus – übersprungen"); return; }
+// Aktuelle Update-Einstellungen. Standard ist "online" (absichtlich, siehe Banner).
+function getUpdateConfig() {
+  const s = readSettingsSync();
+  return {
+    source:  s.updateSource === "smb" ? "smb" : "online",
+    smbPath: String(s.updatePath || "").trim(),
+  };
+}
 
+// version.json aus einem Freigabe-Ordner lesen. Wirft bei jedem Problem einen Fehler.
+async function readRemoteVersion(dir) {
+  const versionPath = path.join(dir, SMB_VERSION_FILE);
+  smbUpdLog("Lese: " + versionPath);
+  const info = JSON.parse(await fs.promises.readFile(versionPath, "utf-8"));
+  if (!info?.version) throw new Error(t("errVersionMissing"));
+  return String(info.version);
+}
+
+// Beim Start (und nach Änderungen in den Einstellungen) prüfen.
+// Probleme gehen als "update:error" mit kind an den Renderer:
+//   online      → Online-Update ist gewählt, aber noch nicht gebaut
+//   noPath      → Freigabe gewählt, aber kein Pfad eingetragen
+//   unreachable → Freigabe/version.json nicht lesbar
+async function checkForUpdates() {
   const send = (channel, payload) => {
     const wnd = win && !win.isDestroyed() ? win : BrowserWindow.getAllWindows()[0];
     if (wnd) wnd.webContents.send(channel, payload);
   };
 
+  const { source, smbPath } = getUpdateConfig();
+  if (source === "online") { send("update:error", { kind: "online" }); return; }
+  if (!smbPath)            { send("update:error", { kind: "noPath" }); return; }
+
   try {
     send("update:checking");
-    const versionPath = path.join(SMB_UPDATE_DIR, SMB_VERSION_FILE);
-    smbUpdLog("Lese: " + versionPath);
-
-    // version.json von der Freigabe lesen
-    const raw = await fs.promises.readFile(versionPath, "utf-8");
-    const info = JSON.parse(raw);
-    const remoteVersion = info.version;
+    const remoteVersion = await readRemoteVersion(smbPath);
     const localVersion = app.getVersion();
     smbUpdLog(`remote=${remoteVersion}  local=${localVersion}`);
 
-    if (remoteVersion && isNewerVersion(remoteVersion, localVersion)) {
+    if (isNewerVersion(remoteVersion, localVersion)) {
       smbUpdLog("Neuere Version verfügbar!");
       send("update:available", { version: remoteVersion });
     } else {
@@ -374,16 +394,46 @@ async function checkSmbUpdate() {
     }
   } catch (e) {
     smbUpdLog("FEHLER: " + String(e?.message || e));
-    send("update:error", { message: String(e?.message || e) });
+    send("update:error", { kind: "unreachable", message: String(e?.message || e) });
   }
 }
+
+// Erneut prüfen, z. B. nachdem die Quelle in den Einstellungen geändert wurde
+ipcMain.handle("smbupdate:check", async () => { await checkForUpdates(); return { ok: true }; });
+
+// "Prüfen"-Knopf in den Einstellungen: nur testen, nichts installieren
+ipcMain.handle("smbupdate:test", async (_e, { dir } = {}) => {
+  const target = String(dir || "").trim();
+  if (!target) return { ok: false, error: t("updateTestNoPath") };
+  try {
+    const version = await readRemoteVersion(target);
+    return { ok: true, version, newer: isNewerVersion(version, app.getVersion()) };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+});
+
+// Ordner-Auswahl für den Update-Pfad
+ipcMain.handle("smbupdate:pickFolder", async () => {
+  const wnd = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0];
+  const result = await dialog.showOpenDialog(wnd, {
+    title: t("dlgPickUpdateFolder"),
+    properties: ["openDirectory", "dontAddToRecent"],
+  });
+  if (result.canceled || !result.filePaths?.[0]) return null;
+  return { dir: result.filePaths[0] };
+});
 
 // Handler: Installer von der Freigabe STILL starten (/S = silent).
 // Der Installer läuft ohne Fenster durch und startet die App danach
 // automatisch neu (dank "runAfterFinish" in der nsis-Konfiguration).
 ipcMain.handle("smbupdate:install", async () => {
+  // Im Entwicklungsmodus gibt es keine installierte App, die ersetzt werden könnte
+  if (!app.isPackaged) return { ok: false, error: t("updateDevNoInstall") };
+  const { smbPath } = getUpdateConfig();
+  if (!smbPath) return { ok: false, error: t("updateNoPath") };
   try {
-    const installerPath = path.join(SMB_UPDATE_DIR, SMB_INSTALLER_NAME);
+    const installerPath = path.join(smbPath, SMB_INSTALLER_NAME);
     smbUpdLog("Starte Installer STILL + Neustart: " + installerPath);
     // /S         = still (ohne Fenster)
     // --force-run = nach der Installation die App automatisch wieder starten
@@ -789,7 +839,7 @@ if (!gotLock) {
     if (win && win.webContents) {
       win.webContents.once("did-finish-load", () => {
         // kleiner Puffer, damit das Banner (initUpdateBanner) sicher registriert ist
-        setTimeout(() => checkSmbUpdate(), 800);
+        setTimeout(() => checkForUpdates(), 800);
       });
     }
   });
