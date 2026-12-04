@@ -191,6 +191,17 @@ html, body {
 .sidebar-settings-btn:hover  { background: var(--bg-hover); color: var(--tx); }
 .sidebar-settings-btn.active { color: var(--ac); }
 
+/* Scrollleisten überall im Theme-Stil (Terminal, Einstellungen, Transfer-Fenster …).
+   Ohne diese Regeln zeichnet Chromium die hellen Windows-Standardleisten. */
+::-webkit-scrollbar        { width: 10px; height: 10px; }
+::-webkit-scrollbar-track  { background: transparent; }
+::-webkit-scrollbar-corner { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: var(--bg-hover-2); border-radius: 5px;
+  border: 2px solid transparent; background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover { background-color: var(--tx-6); }
+
 /* Tree */
 .sidebar-tree { flex: 1; overflow-y: auto; }
 .sidebar-tree::-webkit-scrollbar       { width: 10px; }
@@ -494,6 +505,13 @@ html, body {
   border-color: var(--ac); background: var(--ac-soft); color: var(--tx);
 }
 .rdp-display-icon { font-size: 20px; margin-bottom: 5px; line-height: 1; }
+/* Update-Quelle: beide Karten gleich hoch, Inhalt senkrecht zentriert */
+#settings-updates .rdp-display-card { display: flex; }
+#settings-updates .rdp-display-card-inner {
+  flex: 1;
+  display: flex; flex-direction: column;
+  align-items: center; justify-content: center;
+}
 
 /* Toggle-Switches */
 .rdp-toggle-row {
@@ -657,6 +675,10 @@ details[open] > .rdp-advanced-summary::before { transform: rotate(90deg); }
   -webkit-app-region: no-drag;
 }
 .tab-notes:hover { background: var(--bg-hover); opacity: 1; }
+/* ⇅ ist ein Textzeichen (kein farbiges Emoji wie 📝): braucht eine eigene Farbe,
+   sonst übernimmt der Button die Standard-Textfarbe Schwarz */
+.tab-transfer { color: var(--tx-2); font-size: 14px; font-weight: 700; opacity: 0.85; }
+.tab-transfer:hover { color: var(--ac); }
 
 .tab-notes-popover {
   position: fixed;

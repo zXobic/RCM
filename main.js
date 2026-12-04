@@ -999,6 +999,8 @@ function shutdownAndQuit() {
     }
   }
   webViews.clear();
+  for (const [, tw] of transferWindows) { try { tw.destroy(); } catch {} }
+  transferWindows.clear();
   for (const [, { client, jumpClient }] of sshSessions) { try { client.end(); } catch {} try { jumpClient?.end(); } catch {} }
   sshSessions.clear();
   for (const [, sess] of serialSessions) {
@@ -1638,6 +1640,7 @@ ipcMain.handle("ssh:connect", (_e, { sessionId, host, port, username, password, 
           stream.on("data", send); stream.stderr.on("data", send);
           stream.on("close", () => {
             sshSessions.delete(sessionId);
+            notifyTransferDisconnected(sessionId);
             try { jumpClient?.end(); } catch {}
             if (win && !win.isDestroyed()) win.webContents.send("ssh:closed", { sessionId });
           });
@@ -1703,14 +1706,176 @@ ipcMain.handle("ssh:close",  (_e, { sessionId }) => {
     try { s.stream.end(); s.client.end(); } catch {}
     try { s.jumpClient?.end(); } catch {}
     sshSessions.delete(sessionId);
+    notifyTransferDisconnected(sessionId);
   }
   return { ok: true };
 });
 
 /* ----------------------------------------
+   Transfer-Fenster (SFTP, Aufbau wie WinSCP)
+   Ein eigenes Fenster pro SSH-Sitzung. Es nutzt die bereits offene
+   SSH-Verbindung (SFTP als zweiter Kanal) – kein neues Login, Jumphost
+   funktioniert automatisch mit.
+   Sicherheit: Welches Fenster zu welcher Sitzung gehört, merkt sich main.js
+   anhand des Absenders (event.sender). Das Fenster schickt keine sessionId
+   mit und kann deshalb nur auf "seine" Verbindung zugreifen.
+---------------------------------------- */
+const transferWindows = new Map(); // sessionId → BrowserWindow
+const transferSenders = new Map(); // webContents.id → { sessionId, title }
+const LOCAL_DRIVES = "::drives";   // Pseudo-Ordner "Dieser PC" (Laufwerksliste)
+
+function notifyTransferDisconnected(sessionId) {
+  const w = transferWindows.get(sessionId);
+  if (w && !w.isDestroyed()) w.webContents.send("transfer:disconnected");
+}
+
+// SSH-Sitzung des aufrufenden Transfer-Fensters (oder Fehler)
+function transferSession(e) {
+  const info = transferSenders.get(e.sender.id);
+  const s = info && sshSessions.get(info.sessionId);
+  if (!s) throw new Error(t("transferNotConnected"));
+  return s;
+}
+
+// SFTP-Kanal einmal öffnen und an der Sitzung merken
+function getSftp(s) {
+  if (s.sftp) return Promise.resolve(s.sftp);
+  if (!s.sftpPending) {
+    s.sftpPending = new Promise((resolve, reject) => {
+      s.client.sftp((err, sftp) => {
+        s.sftpPending = null;
+        if (err) return reject(err);
+        s.sftp = sftp;
+        sftp.on("close", () => { s.sftp = null; });
+        resolve(sftp);
+      });
+    });
+  }
+  return s.sftpPending;
+}
+
+ipcMain.handle("transfer:open", (_e, { sessionId, title } = {}) => {
+  if (!sshSessions.has(sessionId)) return { ok: false, error: t("transferNotConnected") };
+  const existing = transferWindows.get(sessionId);
+  if (existing && !existing.isDestroyed()) {
+    if (existing.isMinimized()) existing.restore();
+    existing.focus();
+    return { ok: true };
+  }
+  const light = readSettingsSync().theme === "light";
+  const tw = new BrowserWindow({
+    width: 1100, height: 700, minWidth: 700, minHeight: 400,
+    title: t("transferWindowTitle", title || sessionId),
+    icon: path.join(__dirname, "assets", "icon.ico"),
+    autoHideMenuBar: true,
+    backgroundColor: light ? "#f0f0f0" : "#1e1e1e",
+    webPreferences: {
+      preload: path.join(__dirname, "transfer-preload.js"),
+      contextIsolation: true, nodeIntegration: false, sandbox: true,
+    },
+  });
+  const wcId = tw.webContents.id;
+  transferWindows.set(sessionId, tw);
+  transferSenders.set(wcId, { sessionId, title: String(title || "") });
+  tw.on("closed", () => { transferWindows.delete(sessionId); transferSenders.delete(wcId); });
+  tw.on("page-title-updated", (e) => e.preventDefault()); // unseren Titel behalten
+  tw.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  tw.webContents.on("will-navigate", (e) => e.preventDefault());
+  tw.loadFile("transfer.html");
+  return { ok: true };
+});
+
+// Startdaten für das Fenster: Sprache, Theme, Startordner links und rechts
+ipcMain.handle("transfer:init", async (e) => {
+  const info = transferSenders.get(e.sender.id);
+  const lang = currentLang();
+  const base = {
+    title: info?.title || "",
+    lang,
+    theme: readSettingsSync().theme === "light" ? "light" : "dark",
+    translations: { ...loadLocale("de"), ...loadLocale(lang) },
+    localHome: os.homedir(),
+  };
+  try {
+    const sftp = await getSftp(transferSession(e));
+    const remoteHome = await new Promise((res, rej) =>
+      sftp.realpath(".", (err, p) => (err ? rej(err) : res(p))));
+    return { ok: true, ...base, remoteHome };
+  } catch (err) {
+    return { ok: false, ...base, error: String(err?.message || err) };
+  }
+});
+
+// Linke Seite: lokaler Ordner (oder Laufwerksliste)
+ipcMain.handle("transfer:localList", async (_e, { dir } = {}) => {
+  try {
+    if (!dir || dir === LOCAL_DRIVES) {
+      const letters = "CDEFGHIJKLMNOPQRSTUVWXYZ".split("");
+      const found = await Promise.all(letters.map(async (L) => {
+        try { await fs.promises.access(L + ":\\"); return L; } catch { return null; }
+      }));
+      return {
+        ok: true, dir: LOCAL_DRIVES, parent: null,
+        entries: found.filter(Boolean).map((L) => ({ name: L + ":", isDir: true, isDrive: true, size: null, mtime: null })),
+      };
+    }
+    const full = path.resolve(dir);
+    const dirents = await fs.promises.readdir(full, { withFileTypes: true });
+    const entries = await Promise.all(dirents.map(async (d) => {
+      try {
+        const st = await fs.promises.stat(path.join(full, d.name));
+        return { name: d.name, isDir: st.isDirectory(), size: st.isDirectory() ? null : st.size, mtime: st.mtimeMs };
+      } catch { return null; } // z. B. gesperrte Systemdateien wie pagefile.sys
+    }));
+    const parent = path.dirname(full);
+    return { ok: true, dir: full, parent: parent === full ? LOCAL_DRIVES : parent, entries: entries.filter(Boolean) };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
+
+// Rechte Seite: Ordner auf dem Server
+ipcMain.handle("transfer:remoteList", async (e, { dir } = {}) => {
+  try {
+    const sftp = await getSftp(transferSession(e));
+    const target = path.posix.normalize(dir || "/");
+    const list = await new Promise((res, rej) =>
+      sftp.readdir(target, (err, l) => (err ? rej(err) : res(l))));
+    const entries = await Promise.all(list.map(async (it) => {
+      const longname = it.longname || "";
+      let isDir = it.attrs.isDirectory() || longname.startsWith("d");
+      const isLink = it.attrs.isSymbolicLink() || longname.startsWith("l");
+      if (isLink) {
+        // Verknüpfung: Ziel nachschauen, damit Links auf Ordner wie Ordner funktionieren
+        try {
+          const st = await new Promise((res, rej) =>
+            sftp.stat(path.posix.join(target, it.filename), (err, a) => (err ? rej(err) : res(a))));
+          isDir = st.isDirectory();
+        } catch {}
+      }
+      return {
+        name: it.filename, isDir, isLink,
+        size: isDir ? null : it.attrs.size,
+        mtime: it.attrs.mtime ? it.attrs.mtime * 1000 : null,
+        perms: longname.slice(0, 10),
+      };
+    }));
+    return {
+      ok: true, dir: target,
+      parent: target === "/" ? null : path.posix.dirname(target),
+      entries: entries.filter((x) => x.name !== "." && x.name !== ".."),
+    };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+});
+
+/* ----------------------------------------
    IPC: WEB (WebContentsView)
 ---------------------------------------- */
-function getWnd() { return BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0]; }
+// Immer das Hauptfenster – nicht "das gerade aktive". Sonst würden Web-Tabs
+// im Transfer-Fenster oder in einer iDRAC-Konsole landen, wenn die gerade vorne ist.
+function getWnd() { return (win && !win.isDestroyed()) ? win : BrowserWindow.getAllWindows()[0]; }
 
 ipcMain.handle("web:open", async (_e, { tabId, url, bounds }) => {
   if (!url) throw new Error(t("errUrlRequired"));

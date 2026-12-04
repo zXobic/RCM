@@ -56,6 +56,12 @@ const api = Object.freeze({
     pickFolder: () => ipcRenderer.invoke("smbupdate:pickFolder"),
   }),
 
+  /* --- Dateitransfer (SFTP-Fenster) --- */
+  transfer: Object.freeze({
+    open: ({ sessionId, title }) =>
+      ipcRenderer.invoke("transfer:open", { sessionId: String(sessionId || ""), title: String(title || "") }),
+  }),
+
   /* --- Settings --- */
   tray: Object.freeze({
     apply: () => ipcRenderer.invoke("tray:apply"),

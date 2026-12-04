@@ -1,6 +1,6 @@
 {
   "name": "rcm",
-  "version": "1.0.8",
+  "version": "1.1.0",
   "description": "Remote Connection Manager",
   "_updateHinweis": "Updates laufen ueber den eigenen Mechanismus in main.js (checkForUpdates). Quelle wird in den Einstellungen gewaehlt: 'smb' = Freigabe (Pfad in settings.json), 'online' = noch nicht gebaut. electron-updater ist stillgelegt. build.publish ist absichtlich null (kein interner Pfad im Repo).",
   "main": "main.js",
@@ -48,6 +48,10 @@
       "preload.js",
       "renderer.js",
       "vault-crypto.js",
+      "transfer.html",
+      "transfer.js",
+      "transfer.css",
+      "transfer-preload.js",
       "assets/icon.ico",
       "locales/**/*",
       "index.html",
