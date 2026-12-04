@@ -381,5 +381,21 @@
   "transferItemCount": "{0} Einträge",
   "transferListError": "Fehler: {0}",
   "transferConnectedTo": "Verbunden: {0}",
-  "transferDisconnected": "Verbindung getrennt – der SSH-Tab wurde geschlossen."
+  "transferDisconnected": "Verbindung getrennt – der SSH-Tab wurde geschlossen.",
+  "transferUpload": "Hochladen",
+  "transferDownload": "Herunterladen",
+  "transferGoHint": "Markierte Einträge auf die andere Seite übertragen (F5)",
+  "transferNothingSelected": "Bitte zuerst Dateien oder Ordner markieren.",
+  "transferNoDrivesTarget": "Bitte links zuerst einen Ordner öffnen.",
+  "transferOverwriteConfirm": "{0} Einträge gibt es im Ziel schon:\n\n{1}\n\nÜberschreiben?",
+  "transferScanning": "Sammle Dateien …",
+  "transferProgressUp": "⬆ {0}  ({1} von {2})",
+  "transferProgressDown": "⬇ {0}  ({1} von {2})",
+  "transferEta": "noch {0}",
+  "transferQueued": "+{0} wartend",
+  "transferCancel": "Abbrechen",
+  "transferCancelled": "Übertragung abgebrochen.",
+  "transferDoneUp": "✅ {0} Datei(en) hochgeladen ({1})",
+  "transferDoneDown": "✅ {0} Datei(en) heruntergeladen ({1})",
+  "transferFailed": "❌ Übertragung fehlgeschlagen: {0}"
 }

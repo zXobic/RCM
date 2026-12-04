@@ -8,10 +8,21 @@ body { display: flex; flex-direction: column; height: 100vh; font-size: 13px; }
 .tr-pane  { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--bg); }
 
 .tr-pane-head {
-  padding: 10px 12px 4px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 8px 10px 4px 12px;
   font-size: 11px; font-weight: 600; letter-spacing: .5px; text-transform: uppercase;
   color: var(--tx-5);
 }
+
+/* Übertragen-Knopf oben rechts in jeder Seite */
+.tr-go {
+  padding: 4px 12px; border: none; border-radius: 5px;
+  background: var(--ac); color: #fff;
+  font-size: 12px; font-weight: 500; letter-spacing: 0; text-transform: none;
+  cursor: pointer;
+}
+.tr-go:hover { filter: brightness(1.12); }
+body.is-disconnected .tr-go { opacity: .4; pointer-events: none; }
 
 /* Pfadzeile: ↑  [Pfad]  ⟳ */
 .tr-pathbar { display: flex; gap: 6px; padding: 4px 10px 8px; }
@@ -59,6 +70,20 @@ body { display: flex; flex-direction: column; height: 100vh; font-size: 13px; }
   border-top: 1px solid var(--bd);
 }
 .tr-pane-msg.is-error { color: var(--err); }
+
+/* Fortschritt (über der Statusleiste, nur während einer Übertragung) */
+.tr-queue { padding: 8px 12px 10px; background: var(--bg-2); border-top: 1px solid var(--bd); }
+.tr-queue[hidden] { display: none; }
+.tr-queue-top { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; }
+.tr-queue-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--tx-2); }
+.tr-queue-info  { color: var(--tx-5); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.tr-queue-cancel {
+  padding: 3px 10px; border-radius: 4px; cursor: pointer;
+  background: var(--bg-3); color: var(--tx-2); border: 1px solid var(--bd-in); font-size: 12px;
+}
+.tr-queue-cancel:hover { border-color: var(--err); color: var(--err); }
+.tr-queue-track { height: 6px; border-radius: 3px; background: var(--bg-3); overflow: hidden; }
+.tr-queue-bar   { height: 100%; width: 0%; background: var(--ac); border-radius: 3px; transition: width .15s linear; }
 
 /* Statusleiste ganz unten */
 .tr-status {

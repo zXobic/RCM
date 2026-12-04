@@ -381,5 +381,21 @@
   "transferItemCount": "{0} items",
   "transferListError": "Error: {0}",
   "transferConnectedTo": "Connected: {0}",
-  "transferDisconnected": "Disconnected – the SSH tab was closed."
+  "transferDisconnected": "Disconnected – the SSH tab was closed.",
+  "transferUpload": "Upload",
+  "transferDownload": "Download",
+  "transferGoHint": "Transfer selected items to the other side (F5)",
+  "transferNothingSelected": "Please select files or folders first.",
+  "transferNoDrivesTarget": "Please open a folder on the left first.",
+  "transferOverwriteConfirm": "{0} items already exist at the destination:\n\n{1}\n\nOverwrite?",
+  "transferScanning": "Collecting files …",
+  "transferProgressUp": "⬆ {0}  ({1} of {2})",
+  "transferProgressDown": "⬇ {0}  ({1} of {2})",
+  "transferEta": "{0} left",
+  "transferQueued": "+{0} queued",
+  "transferCancel": "Cancel",
+  "transferCancelled": "Transfer cancelled.",
+  "transferDoneUp": "✅ {0} file(s) uploaded ({1})",
+  "transferDoneDown": "✅ {0} file(s) downloaded ({1})",
+  "transferFailed": "❌ Transfer failed: {0}"
 }

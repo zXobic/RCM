@@ -1726,16 +1726,25 @@ const LOCAL_DRIVES = "::drives";   // Pseudo-Ordner "Dieser PC" (Laufwerksliste)
 
 function notifyTransferDisconnected(sessionId) {
   const w = transferWindows.get(sessionId);
-  if (w && !w.isDestroyed()) w.webContents.send("transfer:disconnected");
+  if (!w || w.isDestroyed()) return;
+  // Laufende/wartende Übertragungen beenden – sonst warten sie ewig auf eine
+  // Antwort von einer Verbindung, die es nicht mehr gibt.
+  cancelTransferJobs(w.webContents.id, w.webContents, t("transferNotConnected"));
+  w.webContents.send("transfer:disconnected");
 }
 
 // SSH-Sitzung des aufrufenden Transfer-Fensters (oder Fehler)
-function transferSession(e) {
-  const info = transferSenders.get(e.sender.id);
+function transferSession(e) { return transferSessionById(e.sender.id); }
+function transferSessionById(webContentsId) {
+  const info = transferSenders.get(webContentsId);
   const s = info && sshSessions.get(info.sessionId);
   if (!s) throw new Error(t("transferNotConnected"));
   return s;
 }
+
+// SFTP-Funktionen mit Callback als Promise aufrufen: await sftpCall(sftp, "stat", pfad)
+const sftpCall = (sftp, fn, ...args) =>
+  new Promise((res, rej) => sftp[fn](...args, (err, val) => (err ? rej(err) : res(val))));
 
 // SFTP-Kanal einmal öffnen und an der Sitzung merken
 function getSftp(s) {
@@ -1777,7 +1786,12 @@ ipcMain.handle("transfer:open", (_e, { sessionId, title } = {}) => {
   const wcId = tw.webContents.id;
   transferWindows.set(sessionId, tw);
   transferSenders.set(wcId, { sessionId, title: String(title || "") });
-  tw.on("closed", () => { transferWindows.delete(sessionId); transferSenders.delete(wcId); });
+  tw.on("closed", () => {
+    cancelTransferJobs(wcId, null); // laufende Übertragungen dieses Fensters stoppen
+    transferWindows.delete(sessionId);
+    transferSenders.delete(wcId);
+    transferJobs.delete(wcId);
+  });
   tw.on("page-title-updated", (e) => e.preventDefault()); // unseren Titel behalten
   tw.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   tw.webContents.on("will-navigate", (e) => e.preventDefault());
@@ -1868,6 +1882,188 @@ ipcMain.handle("transfer:remoteList", async (e, { dir } = {}) => {
   } catch (err) {
     return { ok: false, error: String(err?.message || err) };
   }
+});
+
+/* ---- Hoch-/Herunterladen (Schritt 2) ------------------------------------
+   Ablauf pro Auftrag: 1) alle Dateien sammeln (Ordner rekursiv),
+   2) Zielordner anlegen, 3) Dateien nacheinander kopieren.
+   Aufträge eines Fensters laufen nacheinander (Warteschlange).
+   Fortschritt geht als "transfer:progress", das Ende als "transfer:done" ans Fenster. */
+const transferJobs = new Map(); // webContents.id → { queue: [], running: null }
+let transferJobSeq = 0;
+const TRANSFER_MAX_DEPTH = 32;  // Schutz gegen Endlosschleifen durch Verknüpfungen
+
+// Nur einfache Namen aus der Liste zulassen – keine Pfade, kein ".."
+const isSafeName = (n) => typeof n === "string" && n !== "" && n !== "." && n !== ".." && !/[\\/]/.test(n);
+
+async function planUpload(job) {
+  const plan = { dirs: [], files: [] };
+  const walk = async (localPath, remotePath, rel, depth) => {
+    if (depth > TRANSFER_MAX_DEPTH) return;
+    const st = await fs.promises.stat(localPath);
+    if (st.isDirectory()) {
+      plan.dirs.push(remotePath);
+      for (const n of await fs.promises.readdir(localPath)) {
+        await walk(path.join(localPath, n), path.posix.join(remotePath, n), rel + "/" + n, depth + 1);
+      }
+    } else if (st.isFile()) {
+      plan.files.push({ src: localPath, dst: remotePath, size: st.size, name: rel });
+    }
+  };
+  for (const n of job.names) await walk(path.join(job.srcDir, n), path.posix.join(job.dstDir, n), n, 0);
+  return plan;
+}
+
+async function planDownload(sftp, job) {
+  const plan = { dirs: [], files: [] };
+  const walk = async (remotePath, localPath, rel, depth) => {
+    if (depth > TRANSFER_MAX_DEPTH) return;
+    const st = await sftpCall(sftp, "stat", remotePath); // stat folgt Verknüpfungen
+    if (st.isDirectory()) {
+      plan.dirs.push(localPath);
+      for (const it of await sftpCall(sftp, "readdir", remotePath)) {
+        if (it.filename === "." || it.filename === "..") continue;
+        await walk(path.posix.join(remotePath, it.filename), path.join(localPath, it.filename), rel + "/" + it.filename, depth + 1);
+      }
+    } else if (st.isFile()) {
+      plan.files.push({ src: remotePath, dst: localPath, size: st.size, name: rel });
+    }
+  };
+  for (const n of job.names) await walk(path.posix.join(job.srcDir, n), path.join(job.dstDir, n), n, 0);
+  return plan;
+}
+
+// Ordner auf dem Server anlegen – "existiert schon" ist kein Fehler
+async function remoteMkdir(sftp, dir) {
+  try { await sftpCall(sftp, "mkdir", dir); }
+  catch (err) {
+    try { if ((await sftpCall(sftp, "stat", dir)).isDirectory()) return; } catch {}
+    throw err;
+  }
+}
+
+async function runTransferJob(sender, job) {
+  const send = (channel, data) => { if (!sender.isDestroyed()) sender.send(channel, { jobId: job.id, direction: job.direction, ...data }); };
+
+  // Notbremse: job.abort() beendet den Auftrag sofort – auch wenn ssh2 bei einer
+  // abgerissenen Verbindung nie mehr antwortet (dann würde "await" ewig warten).
+  const aborted = new Promise((_res, rej) => { job.abort = rej; });
+
+  const work = (async () => {
+    const sftp = await getSftp(transferSessionById(sender.id));
+    job.sftp = sftp;
+
+    send("transfer:progress", { phase: "scan" });
+    const plan = job.direction === "up" ? await planUpload(job) : await planDownload(sftp, job);
+    const totalBytes = plan.files.reduce((sum, f) => sum + f.size, 0);
+
+    for (const d of plan.dirs) {
+      if (job.cancelled) break;
+      if (job.direction === "up") await remoteMkdir(sftp, d);
+      else await fs.promises.mkdir(d, { recursive: true });
+    }
+
+    let doneBytes = 0, doneFiles = 0;
+    const started = Date.now();
+    for (const f of plan.files) {
+      if (job.cancelled) break;
+      job.current = f;
+      let lastSent = 0;
+      const step = (transferred) => {
+        const now = Date.now();
+        if (now - lastSent < 150 && transferred < f.size) return; // höchstens ~7× pro Sekunde melden
+        lastSent = now;
+        const bytes = doneBytes + transferred;
+        send("transfer:progress", {
+          phase: "copy", file: f.name, fileIndex: doneFiles + 1, fileCount: plan.files.length,
+          bytes, totalBytes, speed: bytes / Math.max(0.001, (now - started) / 1000),
+        });
+      };
+      await new Promise((res, rej) => {
+        const cb = (err) => (err ? rej(err) : res());
+        // fastPut/fastGet übertragen mit mehreren parallelen Anfragen – deutlich schneller als einfache Streams
+        if (job.direction === "up") sftp.fastPut(f.src, f.dst, { step }, cb);
+        else sftp.fastGet(f.src, f.dst, { step }, cb);
+      });
+      job.current = null;
+      doneBytes += f.size;
+      doneFiles++;
+    }
+    if (job.cancelled) throw new Error(t("transferCancelled"));
+    return { count: doneFiles, bytes: doneBytes };
+  })();
+  work.catch(() => {}); // nach einem Abbruch kann "work" später noch scheitern – das ist dann egal
+
+  try {
+    const result = await Promise.race([work, aborted]);
+    send("transfer:done", { ok: true, ...result });
+  } catch (err) {
+    // Abgebrochen oder Verbindung weg mitten in einer Datei: halbe Datei wegräumen (so gut es geht)
+    if ((job.cancelled || job.abortReason) && job.current) {
+      const f = job.current;
+      if (job.direction === "down") fs.promises.unlink(f.dst).catch(() => {});
+      // Promise.resolve().then(...): transferSessionById wirft sofort, wenn die Verbindung weg ist –
+      // so landet das im .catch() statt aus diesem catch-Block herauszufliegen.
+      else Promise.resolve()
+        .then(() => getSftp(transferSessionById(sender.id)))
+        .then((sf) => sftpCall(sf, "unlink", f.dst))
+        .catch(() => {});
+    }
+    const error = job.cancelled ? t("transferCancelled") : (job.abortReason || String(err?.message || err));
+    send("transfer:done", { ok: false, cancelled: !!job.cancelled, error });
+  }
+}
+
+async function runTransferQueue(sender, q) {
+  if (q.running) return; // läuft schon – der neue Auftrag wird nach den anderen abgearbeitet
+  while (q.queue.length) {
+    q.running = q.queue.shift();
+    try { await runTransferJob(sender, q.running); }
+    catch (err) { console.warn("[transfer] Auftrag fehlgeschlagen:", err?.message || err); }
+    finally { q.running = null; } // auch nach einem unerwarteten Fehler weitermachen
+  }
+}
+
+// Alles stoppen: wartende Aufträge verwerfen, laufenden abbrechen.
+//   reason leer  → der Nutzer hat "Abbrechen" geklickt
+//   reason Text  → anderer Grund, z. B. "Verbindung getrennt" (wird als Fehler gemeldet)
+// Abbrechen = SFTP-Kanal schließen und den Auftrag per job.abort() sofort beenden.
+function cancelTransferJobs(webContentsId, sender, reason) {
+  const q = transferJobs.get(webContentsId);
+  if (!q) return;
+  const userCancel = !reason;
+  for (const job of q.queue.splice(0)) {
+    if (sender && !sender.isDestroyed()) sender.send("transfer:done", {
+      jobId: job.id, direction: job.direction, ok: false,
+      cancelled: userCancel, error: reason || t("transferCancelled"),
+    });
+  }
+  const job = q.running;
+  if (job) {
+    if (userCancel) job.cancelled = true; else job.abortReason = reason;
+    try { job.sftp?.end(); } catch {}
+    try { job.abort?.(new Error(reason || t("transferCancelled"))); } catch {}
+  }
+}
+
+ipcMain.handle("transfer:start", (e, { direction, names, srcDir, dstDir } = {}) => {
+  if (!transferSenders.has(e.sender.id)) return { ok: false, error: t("transferNotConnected") };
+  if (direction !== "up" && direction !== "down") return { ok: false, error: t("errParamMissing") };
+  const list = (Array.isArray(names) ? names : []).filter(isSafeName);
+  if (!list.length || !srcDir || !dstDir) return { ok: false, error: t("transferNothingSelected") };
+  if (srcDir === LOCAL_DRIVES || dstDir === LOCAL_DRIVES) return { ok: false, error: t("transferNoDrivesTarget") };
+
+  const job = { id: ++transferJobSeq, direction, names: list, srcDir: String(srcDir), dstDir: String(dstDir), cancelled: false };
+  let q = transferJobs.get(e.sender.id);
+  if (!q) { q = { queue: [], running: null }; transferJobs.set(e.sender.id, q); }
+  q.queue.push(job);
+  runTransferQueue(e.sender, q); // bewusst ohne await – läuft im Hintergrund weiter
+  return { ok: true, jobId: job.id };
+});
+
+ipcMain.handle("transfer:cancel", (e) => {
+  cancelTransferJobs(e.sender.id, e.sender);
+  return { ok: true };
 });
 
 /* ----------------------------------------

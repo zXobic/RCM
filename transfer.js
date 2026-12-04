@@ -1,5 +1,6 @@
 // transfer.js – Transfer-Fenster (SFTP), Aufbau wie WinSCP
 // Schritt 1: beide Seiten anzeigen und navigieren.
+// Schritt 2: Hoch-/Herunterladen mit Fortschritt, Abbrechen und Überschreiben-Abfrage.
 "use strict";
 
 (async () => {
@@ -41,9 +42,12 @@
   const joinRemote = (dir, name) => dir === "/" ? "/" + name : dir + "/" + name;
 
   // ── Eine Seite (links oder rechts) ───────────────────────────────────
-  function createPane(root, { title, listFn, join, showPerms, startDir }) {
+  function createPane(root, { title, listFn, join, showPerms, startDir, goLabel, onGo }) {
     root.innerHTML = `
-      <div class="tr-pane-head">${esc(title)}</div>
+      <div class="tr-pane-head">
+        <span>${esc(title)}</span>
+        <button class="tr-go" data-act="go" title="${esc(t("transferGoHint"))}">${esc(goLabel)}</button>
+      </div>
       <div class="tr-pathbar">
         <button class="tr-btn" data-act="up" title="${esc(t("transferUp"))}">↑</button>
         <input class="tr-path" type="text" spellcheck="false">
@@ -124,19 +128,30 @@
       const i = Number(row.dataset.i);
       if (ev.ctrlKey) { state.selected.has(i) ? state.selected.delete(i) : state.selected.add(i); }
       else { state.selected.clear(); state.selected.add(i); }
-      render();
+      updateSelection();
     });
+
+    // Nur die Markierung umfärben, die Zeilen selbst bleiben dieselben.
+    // (Ein komplettes render() würde die Zeilen neu erzeugen – dann erkennt
+    //  Chromium den zweiten Klick nicht mehr als Doppelklick.)
+    function updateSelection() {
+      tbody.querySelectorAll("tr[data-i]").forEach((row) => {
+        row.classList.toggle("selected", state.selected.has(Number(row.dataset.i)));
+      });
+    }
     tbody.addEventListener("dblclick", (ev) => {
       const row = ev.target.closest("tr");
       if (!row) return;
       if (row.dataset.up) goUp(); else open(Number(row.dataset.i));
     });
 
-    // Tastatur: Rücktaste = höher, Enter = markierten Ordner öffnen
+    // Tastatur: Rücktaste = höher, Enter = markierten Ordner öffnen, F5 = übertragen (wie WinSCP)
     wrap.addEventListener("keydown", (ev) => {
       if (ev.key === "Backspace") { ev.preventDefault(); goUp(); }
       else if (ev.key === "Enter" && state.selected.size === 1) open([...state.selected][0]);
+      else if (ev.key === "F5") { ev.preventDefault(); onGo(); }
     });
+    root.querySelector('[data-act="go"]').addEventListener("click", () => onGo());
 
     root.querySelector('[data-act="up"]').addEventListener("click", goUp);
     root.querySelector('[data-act="refresh"]').addEventListener("click", () => load(state.dir ?? startDir));
@@ -145,7 +160,14 @@
       if (ev.key === "Escape") pathIn.value = state.dir === DRIVES ? t("transferDrives") : (state.dir ?? "");
     });
 
-    return { load, root };
+    // Namen der markierten Einträge (Laufwerke zählen nicht)
+    const selectedNames = () => [...state.selected]
+      .map((i) => state.entries[i])
+      .filter((e) => e && !e.isDrive)
+      .map((e) => e.name);
+    const refresh = () => load(state.dir ?? startDir);
+
+    return { load, refresh, selectedNames, state, root };
   }
 
   // ── Start ────────────────────────────────────────────────────────────
@@ -162,6 +184,8 @@
     join: joinLocal,
     showPerms: false,
     startDir: info?.localHome || DRIVES,
+    goLabel: t("transferUpload") + " →",
+    onGo: () => startTransfer("up"),
   });
   const remote = createPane(document.getElementById("pane-remote"), {
     title: t("transferRemote"),
@@ -169,7 +193,95 @@
     join: joinRemote,
     showPerms: true,
     startDir: info?.remoteHome || "/",
+    goLabel: "← " + t("transferDownload"),
+    onGo: () => startTransfer("down"),
   });
+
+  // ── Übertragen ───────────────────────────────────────────────────────
+  // Fortschrittsbereich über der Statusleiste (nur sichtbar, solange etwas läuft)
+  const queueEl = document.createElement("div");
+  queueEl.className = "tr-queue";
+  queueEl.hidden = true;
+  queueEl.innerHTML = `
+    <div class="tr-queue-top">
+      <span class="tr-queue-label"></span>
+      <span class="tr-queue-info"></span>
+      <button class="tr-queue-cancel">${esc(t("transferCancel"))}</button>
+    </div>
+    <div class="tr-queue-track"><div class="tr-queue-bar"></div></div>`;
+  status.before(queueEl);
+  const qLabel = queueEl.querySelector(".tr-queue-label");
+  const qInfo  = queueEl.querySelector(".tr-queue-info");
+  const qBar   = queueEl.querySelector(".tr-queue-bar");
+  queueEl.querySelector(".tr-queue-cancel").addEventListener("click", () => window.transfer.cancel());
+
+  const activeJobs = new Set(); // Aufträge, die noch laufen oder warten
+  const fmtTime = (sec) => {
+    sec = Math.max(0, Math.round(sec));
+    const m = Math.floor(sec / 60), s = sec % 60;
+    return m >= 60 ? `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}:${String(s).padStart(2, "0")}`
+                   : `${m}:${String(s).padStart(2, "0")}`;
+  };
+
+  async function startTransfer(direction) {
+    if (document.body.classList.contains("is-disconnected")) return;
+    const src = direction === "up" ? local : remote;
+    const dst = direction === "up" ? remote : local;
+    const names = src.selectedNames();
+    if (!names.length) { setStatus(t("transferNothingSelected"), true); return; }
+    if (local.state.dir === DRIVES) { setStatus(t("transferNoDrivesTarget"), true); return; }
+
+    // Gibt es gleichnamige Einträge im Ziel? Windows unterscheidet keine Groß-/Kleinschreibung.
+    const norm = (n) => direction === "down" ? n.toLowerCase() : n;
+    const existing = new Set(dst.state.entries.map((e) => norm(e.name)));
+    const conflicts = names.filter((n) => existing.has(norm(n)));
+    if (conflicts.length) {
+      const preview = conflicts.slice(0, 8).join("\n") + (conflicts.length > 8 ? "\n…" : "");
+      if (!confirm(t("transferOverwriteConfirm", conflicts.length, preview))) return;
+    }
+
+    const r = await window.transfer.start({ direction, names, srcDir: src.state.dir, dstDir: dst.state.dir });
+    if (!r?.ok) { setStatus(t("transferFailed", r?.error || "?"), true); return; }
+    activeJobs.add(r.jobId);
+    queueEl.hidden = false;
+    if (activeJobs.size > 1) qInfo.textContent = t("transferQueued", activeJobs.size - 1);
+    else { qLabel.textContent = t("transferScanning"); qInfo.textContent = ""; qBar.style.width = "0%"; }
+  }
+
+  window.transfer.onProgress((p) => {
+    queueEl.hidden = false;
+    if (p.phase === "scan") {
+      qLabel.textContent = t("transferScanning");
+      qInfo.textContent = "";
+      qBar.style.width = "0%";
+      return;
+    }
+    const pct = p.totalBytes ? Math.min(100, (p.bytes / p.totalBytes) * 100) : 100;
+    qBar.style.width = pct.toFixed(1) + "%";
+    qLabel.textContent = t(p.direction === "up" ? "transferProgressUp" : "transferProgressDown",
+      p.file, p.fileIndex, p.fileCount);
+    const parts = [Math.floor(pct) + " %", fmtSize(p.speed) + "/s"];
+    if (p.speed > 0 && p.totalBytes > p.bytes) parts.push(t("transferEta", fmtTime((p.totalBytes - p.bytes) / p.speed)));
+    if (activeJobs.size > 1) parts.push(t("transferQueued", activeJobs.size - 1));
+    qInfo.textContent = parts.join("  ·  ");
+  });
+
+  window.transfer.onDone((d) => {
+    activeJobs.delete(d.jobId);
+    if (d.ok) {
+      setStatus(t(d.direction === "up" ? "transferDoneUp" : "transferDoneDown", d.count, fmtSize(d.bytes)), false);
+    } else {
+      setStatus(d.cancelled ? t("transferCancelled") : t("transferFailed", d.error || "?"), !d.cancelled);
+    }
+    // Zielseite neu laden, damit die neuen Dateien zu sehen sind (auch bei Abbruch/Fehler)
+    (d.direction === "up" ? remote : local).refresh();
+    if (!activeJobs.size) queueEl.hidden = true;
+  });
+
+  function setStatus(text, isError) {
+    status.textContent = text;
+    status.classList.toggle("is-error", !!isError);
+  }
 
   local.load(info?.localHome || DRIVES);
   if (info?.ok) {
@@ -181,8 +293,7 @@
   }
 
   window.transfer.onDisconnected(() => {
-    status.textContent = t("transferDisconnected");
-    status.classList.add("is-error");
+    setStatus(t("transferDisconnected"), true);
     document.body.classList.add("is-disconnected");
   });
 })();
